@@ -59,7 +59,9 @@ class ModelConfig:
                     raise ValueError("Ouro must loop the entire stack")
                 loop["baseline"] = baseline
                 if baseline == "ordered_gate":
-                    for key in ("gate_chunks", "gate_type", "beta_mode"):
+                    if getattr(config, "gate_layout", None) != "inclusive_locked_first":
+                        raise ValueError("Unsupported ordered-gate layout; the 17-slot draft cannot use this adapter")
+                    for key in ("gate_chunks", "gate_type", "beta_mode", "gate_layout"):
                         loop[key] = getattr(config, key)
             else:
                 loop.update(attn_res_blocks=config.attn_res_blocks, previous_step=config.previous_step)

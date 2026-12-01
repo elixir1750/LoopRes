@@ -22,7 +22,9 @@ class Gate(BaseOP):
         self._chunks, self._hidden = loop['gate_chunks'], config.hidden_size
         self._eps, self._kind = config.rms_norm_eps, loop['gate_type']
         self._beta_mode = loop['beta_mode']
-        size = self._chunks + 1 if self._kind == 'ordered' else (1 if self._kind == 'scalar' else self._chunks)
+        if loop['gate_layout'] != 'inclusive_locked_first':
+            raise ValueError('Expected the inclusive_locked_first gate layout')
+        size = 1 if self._kind == 'scalar' else self._chunks
         self.p_projection = Linear(3 * self._hidden, size)
         if self._beta_mode == 'token_dynamic':
             self.beta_projection = Linear(3 * self._hidden, 1)
@@ -37,8 +39,9 @@ class Gate(BaseOP):
             inputs = torch.cat((norm(prelude), norm(previous), norm(candidate)), dim=-1)
             logits = self.p_projection.forward(inputs)
             if self._kind == 'ordered':
-                mass = logits.softmax(-1)[..., 1:]
-                p = mass.flip(-1).cumsum(-1).flip(-1)
+                mass = logits.softmax(-1)
+                tail = mass[..., 1:].flip(-1).cumsum(-1).flip(-1).clamp(0., 1.)
+                p = torch.cat((torch.ones_like(mass[..., :1]), tail), dim=-1)
             else:
                 p = logits.sigmoid().expand(*logits.shape[:-1], self._chunks)
             if self._beta_mode == 'token_dynamic':

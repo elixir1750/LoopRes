@@ -2,7 +2,9 @@
 
 The first core invocation is a direct pass. Later invocations retain the old
 state with r = p + beta * r_previous * (1-p), with one beta per token and an
-ordered p per hidden chunk. All gate arithmetic and gate parameters are FP32.
+ordered p per hidden chunk. The ordered projection has C slots; an inclusive
+reverse cumulative sum locks chunk zero to one. All gate arithmetic and gate
+parameters are FP32.
 """
 from __future__ import annotations
 
@@ -11,7 +13,6 @@ from typing import Any
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig, AutoModelForCausalLM, DynamicCache
 from transformers.modeling_outputs import BaseModelOutputWithPast
@@ -24,7 +25,14 @@ class OrderedGateConfig(Qwen3Config):
 
     def __init__(self, steps=3, loop_layers=(7, 21), gate_chunks=16,
                  gate_type='ordered', beta_mode='token_dynamic', beta_init=.5,
-                 p_init_first=.95, p_init_last=.75, **kwargs):
+                 p_bias_init_last=.25, gate_layout='inclusive_locked_first', **kwargs):
+        if {'p_init_first', 'p_init_last'} & kwargs.keys():
+            raise ValueError('The old 17-slot initialization is unsupported; use p_bias_init_last with the 16-slot layout')
+        if gate_layout != 'inclusive_locked_first':
+            raise ValueError('gate_layout must be inclusive_locked_first')
+        if (isinstance(p_bias_init_last, bool) or not isinstance(p_bias_init_last, (int, float))
+                or not math.isfinite(p_bias_init_last)):
+            raise ValueError('p_bias_init_last must be a finite number')
         super().__init__(**kwargs)
         if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
             raise ValueError('steps must be a positive integer')
@@ -37,12 +45,13 @@ class OrderedGateConfig(Qwen3Config):
             raise ValueError('Unknown gate_type')
         if beta_mode not in ('token_dynamic', 'global_scalar', 'fixed_zero', 'fixed_one'):
             raise ValueError('Unknown beta_mode; no-decay is fixed_one')
-        if not 0 < p_init_last < p_init_first < 1 or not 0 < beta_init < 1:
-            raise ValueError('Require 0 < p_init_last < p_init_first < 1 and 0 < beta_init < 1')
+        if not 0 < beta_init < 1:
+            raise ValueError('beta_init must be inside (0,1)')
         self.steps, self.loop_layers = steps, list(loop_layers)
         self.gate_chunks, self.gate_type = gate_chunks, gate_type
         self.beta_mode, self.beta_init = beta_mode, beta_init
-        self.p_init_first, self.p_init_last = p_init_first, p_init_last
+        self.p_bias_init_last = p_bias_init_last
+        self.gate_layout = gate_layout
 
     @property
     def effective_layers(self):
@@ -58,8 +67,8 @@ class OrderedGate(nn.Module):
         self.chunks, self.hidden = config.gate_chunks, config.hidden_size
         self.eps, self.gate_type = config.rms_norm_eps, config.gate_type
         self.beta_mode = config.beta_mode
-        self.p_first, self.p_last, self.beta_init = config.p_init_first, config.p_init_last, config.beta_init
-        size = self.chunks + 1 if self.gate_type == 'ordered' else (1 if self.gate_type == 'scalar' else self.chunks)
+        self.p_bias_init_last, self.beta_init = config.p_bias_init_last, config.beta_init
+        size = 1 if self.gate_type == 'scalar' else self.chunks
         self.p_projection = nn.Linear(3 * self.hidden, size, dtype=torch.float32)
         if self.beta_mode == 'token_dynamic':
             self.beta_projection = nn.Linear(3 * self.hidden, 1, dtype=torch.float32)
@@ -70,16 +79,8 @@ class OrderedGate(nn.Module):
     @torch.no_grad()
     def reset_parameters(self):
         self.p_projection.weight.zero_()
-        target = torch.linspace(self.p_first, self.p_last, self.chunks,
-                                dtype=torch.float32, device=self.p_projection.bias.device)
-        if self.gate_type == 'ordered':
-            # Exclusive reverse cumsum(softmax(log(q))) recovers target exactly.
-            masses = torch.cat((1 - target[:1], target[:-1] - target[1:], target[-1:]))
-            self.p_projection.bias.copy_(masses.log())
-        elif self.gate_type == 'unordered':
-            self.p_projection.bias.copy_(torch.logit(target))
-        else:
-            self.p_projection.bias.fill_(torch.logit(target.mean()).item())
+        self.p_projection.bias.zero_()
+        self.p_projection.bias[-1] = self.p_bias_init_last
         logit = math.log(self.beta_init / (1 - self.beta_init))
         if self.beta_mode == 'token_dynamic':
             self.beta_projection.weight.zero_()
@@ -107,8 +108,11 @@ class OrderedGate(nn.Module):
             inputs = torch.cat((norm(prelude), norm(previous), norm(candidate)), dim=-1)
             logits = self.p_projection(inputs)
             if self.gate_type == 'ordered':
-                mass = logits.softmax(dim=-1)[..., 1:]
-                p = mass.flip(-1).cumsum(-1).flip(-1)
+                mass = logits.softmax(dim=-1)
+                # p_c = sum(q_j, j >= c). Set p_0 exactly to one rather than
+                # relying on the softmax sum to round to one in FP32.
+                tail = mass[..., 1:].flip(-1).cumsum(-1).flip(-1).clamp(0., 1.)
+                p = torch.cat((torch.ones_like(mass[..., :1]), tail), dim=-1)
             else:
                 p = logits.sigmoid().expand(*logits.shape[:-1], self.chunks)
             if self.beta_mode == 'token_dynamic':
@@ -221,7 +225,7 @@ AutoModelForCausalLM.register(OrderedGateConfig, OrderedGateForCausalLM)
 
 def build_ordered_gate(name, attention, options, dtype):
     unknown = set(options) - {'baseline', 'steps', 'loop_layers', 'gate_chunks', 'gate_type',
-                              'beta_mode', 'beta_init', 'p_init_first', 'p_init_last'}
+                              'beta_mode', 'beta_init', 'p_bias_init_last', 'gate_layout'}
     if unknown:
         raise ValueError(f'Unknown ordered gate settings: {sorted(unknown)}')
     options = dict(options)

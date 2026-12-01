@@ -11,7 +11,8 @@ TRAINING_KEYS = {
     "warmup_ratio", "lr_scheduler_type", "lr_scheduler_kwargs", "gradient_checkpointing", "save_steps", "save_total_limit",
 }
 # `loopres.model.build`'s keys: the base model, and for LoopRes its constructor's.
-MODEL_KEYS = {"name", "attn_implementation", "steps", "loop_layers", "attn_res_blocks", "previous_step", "baseline", "retention_init"}
+MODEL_KEYS = {"name", "attn_implementation", "steps", "loop_layers", "attn_res_blocks", "previous_step", "baseline", "retention_init",
+              "gate_chunks", "gate_type", "beta_mode", "beta_init", "gate_layout", "p_bias_init_last"}
 
 
 class ConfigTest(unittest.TestCase):
@@ -23,6 +24,11 @@ class ConfigTest(unittest.TestCase):
                 config = yaml.safe_load(path.read_text())
                 self.assertLessEqual(set(config["model"]), MODEL_KEYS)
                 self.assertEqual(config["model"]["attn_implementation"], "flash_attention_2")
+                if config["model"].get("baseline") == "ordered_gate":
+                    self.assertEqual(config["model"]["gate_chunks"], 16)
+                    self.assertEqual(config["model"]["gate_layout"], "inclusive_locked_first")
+                    self.assertEqual(config["model"]["p_bias_init_last"], .25)
+                    self.assertEqual(config["model"]["beta_init"], .5)
                 self.assertEqual(set(config["data"]), {"train", "sample_length"})
                 training = config["training"]
                 self.assertLessEqual(set(training), TRAINING_KEYS)

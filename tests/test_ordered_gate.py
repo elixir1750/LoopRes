@@ -1,3 +1,4 @@
+import math
 import tempfile
 import unittest
 
@@ -29,16 +30,21 @@ class OrderedGateTests(unittest.TestCase):
         gate = OrderedGate(config())
         values = [torch.randn(2, 7, 128) for _ in range(3)]
         state, p, beta, r1 = gate(*values)
-        expected = torch.linspace(.95, .75, 16).expand_as(p)
+        denominator = 15 + math.exp(.25)
+        expected = p.new_tensor([(15-c+math.exp(.25))/denominator for c in range(16)]).expand_as(p)
         torch.testing.assert_close(p, expected)
+        self.assertEqual(gate.p_projection.weight.shape, (16, 384))
+        self.assertTrue(torch.equal(gate.p_projection.weight, torch.zeros_like(gate.p_projection.weight)))
+        self.assertTrue(torch.equal(gate.p_projection.bias, p.new_tensor([0.]*15 + [.25])))
+        self.assertTrue(torch.equal(p[..., 0], torch.ones_like(p[..., 0])))
         self.assertTrue(torch.equal(beta, torch.full_like(beta, .5)))
         self.assertTrue(torch.equal(state, values[2]))
         _, _, _, r2 = gate(*values, r1)
         _, _, _, r3 = gate(*values, r2)
         torch.testing.assert_close(r2, p + .5*p*(1-p))
         torch.testing.assert_close(r3, p + .5*r2*(1-p))
-        self.assertAlmostEqual(r3[0,0,0].item(), .97434375, places=6)
-        self.assertAlmostEqual(r3[0,0,-1].item(), .85546875, places=6)
+        self.assertEqual(r3[0,0,0].item(), 1.)
+        self.assertAlmostEqual(r3[0,0,-1].item(), .1318956798, places=6)
 
     def test_monotonic_and_content_dependent_after_weight_change(self):
         gate = OrderedGate(config())
@@ -51,7 +57,9 @@ class OrderedGateTests(unittest.TestCase):
             _, p, beta, retained = gate(*values, retained)
             self.assertTrue((p[..., :-1] >= p[..., 1:]).all())
             self.assertTrue((retained[..., :-1] >= retained[..., 1:]).all())
-            self.assertTrue(((p>0) & (p<1)).all())
+            self.assertTrue(torch.equal(p[..., 0], torch.ones_like(p[..., 0])))
+            self.assertTrue(torch.equal(retained[..., 0], torch.ones_like(retained[..., 0])))
+            self.assertTrue(((p[..., 1:]>0) & (p[..., 1:]<1)).all())
         self.assertGreater(p.std(dim=1).sum().item(), 0)
         self.assertGreater(beta.std().item(), 0)
 
@@ -66,11 +74,27 @@ class OrderedGateTests(unittest.TestCase):
             state, _, _, retained = gate(prelude, state, candidate, r1 if _ == 0 else retained)
         state.square().mean().backward()
         self.assertIsNotNone(r1.grad)
-        self.assertGreater(r1.grad.abs().sum().item(), 0)
+        self.assertTrue(torch.equal(r1.grad[..., 0], torch.zeros_like(r1.grad[..., 0])))
+        self.assertGreater(r1.grad[..., 1:].abs().sum().item(), 0)
         for name, parameter in gate.named_parameters():
             self.assertIsNotNone(parameter.grad, name)
             self.assertTrue(torch.isfinite(parameter.grad).all(), name)
             self.assertGreater(parameter.grad.abs().sum().item(), 0, name)
+
+    def test_first_chunk_stays_locked_with_arbitrary_content_and_beta(self):
+        prelude = torch.randn(2, 7, 128)
+        first = torch.randn_like(prelude)
+        for beta_init in (.01, .5, .99):
+            gate = OrderedGate(config(beta_init=beta_init))
+            with torch.no_grad():
+                gate.p_projection.weight.normal_(std=.03)
+                gate.beta_projection.weight.normal_(std=.02)
+            state, _, _, retained = gate(prelude, prelude, first)
+            for _ in range(4):
+                state, p, _, retained = gate(prelude, state, torch.randn_like(state), retained)
+                self.assertTrue(torch.equal(p[..., 0], torch.ones_like(p[..., 0])))
+                self.assertTrue(torch.equal(retained[..., 0], torch.ones_like(retained[..., 0])))
+                self.assertTrue(torch.equal(state[..., :8], first[..., :8]))
 
     def test_no_decay_and_no_accumulation_are_distinct(self):
         values = [torch.randn(1,3,128) for _ in range(3)]
@@ -127,16 +151,28 @@ class OrderedGateTests(unittest.TestCase):
                 model.save_pretrained(tmp)
                 restored=AutoModelForCausalLM.from_pretrained(tmp, attn_implementation='eager').eval()
                 self.assertIsInstance(restored,OrderedGateForCausalLM)
+                self.assertEqual(restored.config.gate_layout, 'inclusive_locked_first')
+                self.assertEqual(restored.config.p_bias_init_last, .25)
+                self.assertEqual(restored.model.gate.p_projection.out_features, 16)
                 self.assertTrue(torch.equal(expected,restored(ids,use_cache=False).logits))
 
     def test_ablation_initialization_and_validation(self):
         for kind in ('ordered','unordered','scalar'):
             gate=OrderedGate(config(gate_type=kind,beta_mode='global_scalar'))
             _,p,beta,_=gate(*[torch.randn(1,2,128) for _ in range(3)])
-            target=torch.linspace(.95,.75,16)
-            torch.testing.assert_close(p.mean(),target.mean())
+            bias=gate.p_projection.bias
+            torch.testing.assert_close(bias, bias.new_tensor([0.]*(len(bias)-1)+[.25]))
+            if kind == 'ordered':
+                target=p.new_tensor([(15-c+math.exp(.25))/(15+math.exp(.25)) for c in range(16)])
+            elif kind == 'unordered':
+                target=p.new_tensor([.5]*15+[1/(1+math.exp(-.25))])
+            else:
+                target=p.new_full((16,),1/(1+math.exp(-.25)))
+            torch.testing.assert_close(p[0,0],target)
             self.assertTrue(torch.equal(beta,torch.full_like(beta,.5)))
-        for options in [dict(beta_mode='unknown'),dict(p_init_first=1.),dict(p_init_last=.96),dict(gate_chunks=3)]:
+        for options in [dict(beta_mode='unknown'),dict(p_bias_init_last=float('nan')),
+                        dict(p_bias_init_last=float('inf')),dict(gate_layout='exclusive'),
+                        dict(p_init_first=.95),dict(p_init_last=.75),dict(gate_chunks=3)]:
             with self.assertRaises(ValueError):config(**options)
 
 if __name__=='__main__':

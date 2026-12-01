@@ -7,7 +7,9 @@ cd LoopRes
 
 当前分支包含论文对齐的 Huginn/Ouro 实现、MiniSGL continuous batching 适配、每1000步保留最近一个完整 checkpoint 的轮换，以及实验性的 ordered gate。Huginn/Ouro 的既有验证记录在 docs/paper-aligned-baselines.md 和 docs/minisgl-recurrent.md；这些记录包含 PT 特定路径与历史作业，不能直接当成新集群上的运行结果。
 
-**Ordered gate 尚未进行 GPU smoke。** 当前代码仍是17槽 softmax、首块不硬锁、p_init_first=0.95、p_init_last=0.75、beta_init=0.5。讨论中的16槽/首块硬锁/最后 bias=0.25尚未实现。请先完成初始化决策，再进行新集群的训练。
+**Ordered gate已实现16槽版本，尚未进行模型测试或GPU smoke，本次没有提交实验。** 默认`W_p=0`、`b_p=[0,...,0,0.25]`，反向含当前项累加；第一块`p_0=r_0=1`精确锁住。初始`beta=0.5`且可学习。配置字段为`gate_layout: inclusive_locked_first`和`p_bias_init_last: 0.25`。
+
+更新旧的8B YAML时，删除`p_init_first`和`p_init_last`，添加上述两个字段。旧17槽配置与权重不会被静默兼容；请从基座建立新模型，或单独设计明确的权重迁移。完整公式和初始化解析值见[ordered-gate-baseline.md](ordered-gate-baseline.md)。
 
 ## 可移植入口
 

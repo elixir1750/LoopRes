@@ -9,8 +9,9 @@ model:
   gate_type: ordered
   beta_mode: token_dynamic
   beta_init: 0.5
-  p_init_first: 0.95
-  p_init_last: 0.75
+  gate_layout: inclusive_locked_first
+  # Exactly 16 logits: bias[0:15]=0, bias[15]=0.25; p[0]=1.
+  p_bias_init_last: 0.25
 data:
   train: data/Qwen3-8B-16k/train
   sample_length: 16384
