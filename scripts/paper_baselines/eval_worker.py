@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import sys
 import time
 import traceback
@@ -22,6 +23,23 @@ def write_json(path, value):
     temporary = path.with_suffix('.tmp')
     temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n')
     temporary.replace(path)
+
+
+
+def run_captured(argv, *, cwd=None, env=None, timeout=None):
+    """Capture through files so long deadlines never enter poll(int milliseconds)."""
+    with tempfile.TemporaryFile(mode='w+', encoding='utf-8', errors='replace') as stdout, \
+         tempfile.TemporaryFile(mode='w+', encoding='utf-8', errors='replace') as stderr:
+        with subprocess.Popen(argv, cwd=cwd, env=env, stdout=stdout, stderr=stderr) as process:
+            try:
+                process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                stdout.seek(0); stderr.seek(0)
+                raise subprocess.TimeoutExpired(argv, timeout, output=stdout.read(), stderr=stderr.read()) from None
+            stdout.seek(0); stderr.seek(0)
+            return subprocess.CompletedProcess(argv, process.returncode, stdout.read(), stderr.read())
 
 
 def main():
@@ -71,8 +89,7 @@ def main():
         commands.append(dict(phase=phase, argv=argv, cwd=str(cwd or workspace), started_at=stamp()))
         write_json(outputs / 'commands.json', commands)
         try:
-            done = subprocess.run(argv, cwd=cwd or workspace, env=environment, capture_output=True,
-                                  text=True, errors='replace', timeout=timeout)
+            done = run_captured(argv, cwd=cwd or workspace, env=environment, timeout=timeout)
         except subprocess.TimeoutExpired as error:
             text = (error.stdout or b'')
             if isinstance(text, bytes):
@@ -128,6 +145,9 @@ print('triton_device',driver.active.get_current_device(),flush=True)
         assert resolved['transformers'] == '4.52.4'
         assert resolved['qwen3_update_causal_mask_present']
         write_json(outputs / 'venv-runtime.json', resolved)
+        run([python, '-m', 'pytest', 'tests/test_eval_worker_process.py', '-q', '-o',
+             'cache_dir=' + str(local_tmp / 'pytest-cache'), '--junitxml', str(outputs / 'timeout-regression.xml')],
+            'long-timeout-regression', 180, cwd=inputs / 'project')
         run([python, str(inputs / 'evaluate.py'), str(attempt)],
             'full-minisgl-checkpoint-benchmarks', 45 * 24 * 3600, cwd=inputs / 'project')
         summary = json.loads((outputs / 'checkpoint-benchmarks-complete.json').read_text())
