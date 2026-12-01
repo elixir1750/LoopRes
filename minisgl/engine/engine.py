@@ -129,7 +129,8 @@ class Engine:
             }
         else:
             state = dict(load_weight(config.model_path, self.device))
-            return {k: v.to(self.dtype) for k, v in state.items()}
+            expected = self.model.state_dict()
+            return {k: v.to(expected[k].dtype if k in expected else self.dtype) for k, v in state.items()}
 
     def _determine_num_pages(self, old_free_memory: int, config: EngineConfig) -> int:
         new_free_memory = self._sync_get_memory()[1]

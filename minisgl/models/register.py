@@ -5,6 +5,7 @@ from .config import ModelConfig
 _MODEL_REGISTRY = {
     "Qwen3ForCausalLM": (".qwen3", "Qwen3ForCausalLM"),
     "LoopResForCausalLM": (".loop", "LoopResForCausalLM"),
+    "OrderedGateForCausalLM": (".loop", "OrderedGateForCausalLM"),
     "RecurrentForCausalLM": (".loop", "RecurrentForCausalLM"),
 }
 

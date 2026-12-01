@@ -48,16 +48,19 @@ class ModelConfig:
                 "loop_layers": tuple(config.loop_layers),
                 "base_layers": num_layers,
             }
-            baseline = getattr(config, "baseline", None)
+            baseline = "ordered_gate" if getattr(config, "model_type", None) == "loopres_ordered_gate" else getattr(config, "baseline", None)
             if baseline is not None:
                 first, last = loop["loop_layers"]
-                if baseline not in ("huginn", "ouro") or not 0 <= first < last <= num_layers:
+                if baseline not in ("huginn", "ouro", "ordered_gate") or not 0 <= first < last <= num_layers:
                     raise ValueError("Invalid recurrent baseline or loop interval")
                 if not isinstance(config.steps, int) or config.steps < 1:
                     raise ValueError("Recurrent steps must be a positive integer")
                 if baseline == "ouro" and (first, last) != (0, num_layers):
                     raise ValueError("Ouro must loop the entire stack")
                 loop["baseline"] = baseline
+                if baseline == "ordered_gate":
+                    for key in ("gate_chunks", "gate_type", "beta_mode"):
+                        loop[key] = getattr(config, key)
             else:
                 loop.update(attn_res_blocks=config.attn_res_blocks, previous_step=config.previous_step)
             num_layers = cache_layers(loop)

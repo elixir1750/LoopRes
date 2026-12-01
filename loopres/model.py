@@ -275,6 +275,9 @@ def build(config: Mapping[str, Any], dtype: torch.dtype = torch.bfloat16) -> Qwe
     `LoopResForCausalLM` of the remaining keys, or with none the stock pretrained model."""
     options = dict(config)
     name, attention = options.pop("name"), options.pop("attn_implementation")
+    if options.get("baseline") == "ordered_gate":
+        from loopres.ordered_gate import build_ordered_gate
+        return build_ordered_gate(name, attention, options, dtype)
     if "baseline" in options:
         from loopres.baselines import build_baseline
         return build_baseline(name, attention, options, dtype)

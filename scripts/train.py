@@ -166,6 +166,8 @@ def main() -> None:
         policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
         for layer in model.model.layers:
             fully_shard(layer, mp_policy=policy, reshard_after_forward=False)
+        if model.config.model_type == "loopres_ordered_gate":
+            fully_shard(model.model.gate, mp_policy=MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32, cast_forward_inputs=False), reshard_after_forward=False)
         fully_shard(train_model, mp_policy=policy, reshard_after_forward=False)
 
     # -----------------------------------------------------------------------
@@ -270,6 +272,10 @@ def main() -> None:
         normalizer = tokens.item() / world
         if normalizer <= 0:
             raise ValueError("Training batch has no labelled tokens")
+        gate_sums = {}
+        collect_gate = model.config.model_type == "loopres_ordered_gate" and (step == 0 or (step + 1) % 100 == 0 or step + 1 == final_step)
+        if model.config.model_type == "loopres_ordered_gate":
+            model.model.collect_gate_stats = collect_gate
         for micro, batch in enumerate(micro_batches):
             batch = {name: value.cuda() for name, value in batch.items()}
             if distributed:
@@ -279,6 +285,9 @@ def main() -> None:
             # The loss: the cross-entropy over the step's labelled tokens, every rank's.
             (ce.sum() / normalizer).backward()
             sums += torch.stack([ce.detach().sum(), ce.new_tensor(len(ce))])
+            if collect_gate:
+                for key, value in model.model.gate_moments.items():
+                    gate_sums[key] = gate_sums.get(key, 0) + value
 
         # -----------------------------------------------------------------------
         # 8. Apply the update: clip the gradient, step the optimizer and the schedule.
@@ -293,6 +302,16 @@ def main() -> None:
             grad_norm = grad_norm.full_tensor()
         if not torch.isfinite(grad_norm).all():
             raise FloatingPointError("Non-finite gradient norm")
+        gate_grad_norm = None
+        if collect_gate:
+            squared = torch.zeros((), dtype=torch.float32, device="cuda")
+            for parameter in model.model.gate.parameters():
+                if parameter.grad is not None:
+                    grad = parameter.grad
+                    squared += (grad.to_local() if isinstance(grad, DTensor) else grad).float().square().sum()
+            if distributed:
+                dist.all_reduce(squared)
+            gate_grad_norm = squared.sqrt().item()
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
@@ -304,6 +323,16 @@ def main() -> None:
         if distributed:
             dist.all_reduce(sums)
         metrics = {"train/ce": (sums[0] / sums[1]).item()}
+        if collect_gate:
+            keys = sorted(gate_sums)
+            moments = torch.stack([gate_sums[key] for key in keys])
+            if distributed:
+                dist.all_reduce(moments)
+            for key, (total_value, squared_value, count) in zip(keys, moments.tolist()):
+                mean = total_value / count
+                metrics[key + "_mean"] = mean
+                metrics[key + "_std"] = max(0., squared_value / count - mean * mean) ** .5
+            metrics["gate/grad_norm"] = gate_grad_norm
         metrics["train/lr"] = scheduler.get_last_lr()[0]
         metrics["train/grad_norm"] = grad_norm.item()
         metrics["train/epoch"] = epoch

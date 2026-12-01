@@ -15,3 +15,8 @@ def RecurrentForCausalLM(config):
     from .recurrent import Model
 
     return Model(config)
+
+
+def OrderedGateForCausalLM(config):
+    from .ordered_gate import Model
+    return Model(config)

@@ -34,7 +34,7 @@ def recurrent_serving_dtype(checkpoint: Path, requested: str | None = None) -> s
     config_path = Path(checkpoint) / 'config.json'
     if config_path.is_file():
         config = json.loads(config_path.read_text())
-        if config.get('model_type') == 'loopres_baseline' and config.get('baseline') in ('huginn', 'ouro'):
+        if config.get('model_type') == 'loopres_ordered_gate' or (config.get('model_type') == 'loopres_baseline' and config.get('baseline') in ('huginn', 'ouro')):
             return 'float16'
     return None
 
