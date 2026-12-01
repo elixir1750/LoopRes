@@ -7,7 +7,8 @@ samples per micro-batch, their documents as one varlen sequence. `training.max_s
 training steps of the `epochs` order. The loss is the cross-entropy of the model's output, summed over tokens and divided
 by the labelled tokens of the whole step's batch, across every rank. A checkpoint is written every `save_steps` and at
 the end, as a transformers checkpoint in bfloat16 with the base model's tokenizer; the run config is copied to the
-output directory as `config.yaml`.
+output directory as `config.yaml`. Optional `save_total_limit` keeps only the newest complete saves; a new
+checkpoint is validated and atomically published before an older checkpoint is removed.
 A checkpoint also holds the sharded model and optimizer state, each rank's RNG state and `trainer.json`, written
 last; `--resume` continues from the output directory's latest complete checkpoint at the next training step of
 the same precomputed data order, on the same ranks and batch.
@@ -45,6 +46,7 @@ from torch.utils.checkpoint import checkpoint as recompute
 from transformers import AutoConfig, AutoModelForCausalLM, get_scheduler
 
 from loopres.data import Dataset, collate, load_tokenizer, pack
+from scripts.checkpointing import prepare_checkpoint, publish_checkpoint
 from loopres.model import LoopResConfig, LoopResForCausalLM, build
 
 
@@ -59,20 +61,28 @@ class TrainModel(nn.Module):
     def forward(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
         """The cross-entropy at every labelled token, `[tokens]`, the logits chunked and recomputed in
         backward."""
-        hidden = self.model.model(
-            batch["input_ids"], position_ids=batch["position_ids"], use_cache=False
-        ).last_hidden_state
+        ouro = getattr(self.model.config, "baseline", None) == "ouro"
+        options = {"output_loop_hidden_states": True} if ouro else {}
+        output = self.model.model(
+            batch["input_ids"], position_ids=batch["position_ids"], use_cache=False, **options
+        )
+        hiddens = output.loop_hidden_states if ouro else (output.last_hidden_state,)
         labelled = batch["labels"] != -100
         targets = batch["labels"][labelled]
 
         def token_ce(hidden: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
             return F.cross_entropy(self.model.lm_head(hidden).float(), target, reduction="none")
 
-        # 2048 tokens' logits at a time, recomputed in backward instead of stored.
-        parts = zip(hidden[labelled].split(2048), targets.split(2048))
-        if not torch.is_grad_enabled():
-            return torch.cat([token_ce(*part) for part in parts])
-        return torch.cat([recompute(token_ce, *part, use_reentrant=False) for part in parts])
+        # Uniform per-loop CE for Ouro, with the same global labelled-token denominator.
+        losses = []
+        for hidden in hiddens:
+            parts = zip(hidden[labelled].split(2048), targets.split(2048))
+            if torch.is_grad_enabled():
+                value = torch.cat([recompute(token_ce, *part, use_reentrant=False) for part in parts])
+            else:
+                value = torch.cat([token_ce(*part) for part in parts])
+            losses.append(value)
+        return torch.stack(losses).mean(0) if ouro else losses[0]
 
 
 def checkpoint_step(directory: Path) -> int:
@@ -119,9 +129,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--resume", action="store_true", help="continue from the latest complete checkpoint")
+    parser.add_argument("--stop-after", type=int, help="Stop and save at this absolute step without shortening the LR schedule")
     args = parser.parse_args()
+    if args.stop_after is not None and args.stop_after < 1:
+        parser.error("stop-after must be positive")
     config = yaml.safe_load(args.config.read_text())
     training = config["training"]
+    keep = training.get("save_total_limit")
+    if keep is not None and (isinstance(keep, bool) or not isinstance(keep, int) or keep < 1):
+        raise ValueError("save_total_limit must be a positive integer")
 
     # -----------------------------------------------------------------------
     # 1. Set up: the process group under torchrun, the seed and the output directory.
@@ -228,11 +244,16 @@ def main() -> None:
         project, name = os.environ.get("WANDB_PROJECT", "LoopRes"), training["run_name"]
         run = wandb.init(project=project, name=name, config=config, id=run_id, resume="must" if run_id else None)
 
-    for epoch, start in schedule[step:]:
+    final_step = min(total, args.stop_after or total)
+    first_step = step
+    run_started = time.perf_counter()
+    torch.cuda.reset_peak_memory_stats()
+    for epoch, start in schedule[step:final_step]:
 
         # -----------------------------------------------------------------------
         # 7. One training step: forward and backward over its micro-batches.
         # -----------------------------------------------------------------------
+        torch.cuda.synchronize()
         started = time.perf_counter()
         # Summed cross-entropy and labelled tokens.
         sums = torch.zeros(2, device="cuda")
@@ -247,6 +268,8 @@ def main() -> None:
             # equal share of it and the summed update comes out as sum(ce) / global tokens.
             dist.all_reduce(tokens)
         normalizer = tokens.item() / world
+        if normalizer <= 0:
+            raise ValueError("Training batch has no labelled tokens")
         for micro, batch in enumerate(micro_batches):
             batch = {name: value.cuda() for name, value in batch.items()}
             if distributed:
@@ -260,9 +283,16 @@ def main() -> None:
         # -----------------------------------------------------------------------
         # 8. Apply the update: clip the gradient, step the optimizer and the schedule.
         # -----------------------------------------------------------------------
+        bad = (~torch.isfinite(sums).all()).to(torch.int32)
+        if distributed:
+            dist.all_reduce(bad, op=dist.ReduceOp.MAX)
+        if bad.item():
+            raise FloatingPointError("Non-finite training loss")
         grad_norm = torch.nn.utils.clip_grad_norm_(train_model.parameters(), training["max_grad_norm"])
         if isinstance(grad_norm, DTensor):
             grad_norm = grad_norm.full_tensor()
+        if not torch.isfinite(grad_norm).all():
+            raise FloatingPointError("Non-finite gradient norm")
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
@@ -277,12 +307,22 @@ def main() -> None:
         metrics["train/lr"] = scheduler.get_last_lr()[0]
         metrics["train/grad_norm"] = grad_norm.item()
         metrics["train/epoch"] = epoch
-        metrics["train/step_seconds"] = time.perf_counter() - started
+        torch.cuda.synchronize()
+        runtime = torch.tensor([time.perf_counter() - started,
+            torch.cuda.max_memory_allocated() / 2**30, torch.cuda.max_memory_reserved() / 2**30],
+            dtype=torch.float64, device="cuda")
+        if distributed:
+            dist.all_reduce(runtime, op=dist.ReduceOp.MAX)
+        seconds, allocated, reserved = runtime.tolist()
+        metrics["train/step_seconds"] = seconds
+        metrics["train/peak_allocated_gib"] = allocated
+        metrics["train/peak_reserved_gib"] = reserved
 
         # -----------------------------------------------------------------------
         # 10. Every save_steps: write the full model, then the sharded optimizer and trainer state.
         # -----------------------------------------------------------------------
-        if step % training["save_steps"] == 0 or step == total:
+        if step % training["save_steps"] == 0 or step == final_step:
+            save_started = time.perf_counter()
             # A float32 copy on every rank's GPU; rank 0 writes it in bfloat16 with the tokenizer.
             state = train_model.state_dict()
             if distributed:
@@ -290,34 +330,59 @@ def main() -> None:
             options = dict(config["model"])
             base = options.pop("name")
             options.pop("attn_implementation")
-            copy = (
-                LoopResForCausalLM(LoopResConfig.from_pretrained(base, **options))
-                if options
-                else AutoModelForCausalLM.from_config(AutoConfig.from_pretrained(base))
-            ).cuda()
+            # Keep the registered architecture, including recurrent baselines.
+            copy = AutoModelForCausalLM.from_config(model.config, torch_dtype=torch.float32).cuda()
             copy.load_state_dict({name.removeprefix("model."): value for name, value in state.items()})
             checkpoint = output / f"checkpoint-{step}"
+            pending = output / f".checkpoint-{step}.pending"
             if rank == 0:
+                prepare_checkpoint(output, step, world)
                 tokenizer = load_tokenizer(base)
                 # A reply ends at the chat template's turn end, which the base model's generation config, trained
                 # without it, does not stop on.
                 end = tokenizer.convert_tokens_to_ids("<|im_end|>")
                 copy.generation_config.eos_token_id = [end, tokenizer.eos_token_id]
                 copy.generation_config.pad_token_id = tokenizer.eos_token_id
-                copy.to(torch.bfloat16).save_pretrained(checkpoint)
-                tokenizer.save_pretrained(checkpoint)
+                copy.to(torch.bfloat16).save_pretrained(pending)
+                tokenizer.save_pretrained(pending)
             if distributed:
                 dist.barrier()
             trainer = {"step": step, "scheduler": scheduler.state_dict(), "alignment": alignment}
             trainer["wandb"] = run.id if run else None
-            save_state(checkpoint, train_model, optimizer, trainer, rank, distributed)
+            save_state(pending, train_model, optimizer, trainer, rank, distributed)
+            publication_error = [None]
+            if rank == 0:
+                try:
+                    publish_checkpoint(pending, output, step, world, keep)
+                except Exception as error:
+                    publication_error[0] = f"{type(error).__name__}: {error}"
+            if distributed:
+                dist.broadcast_object_list(publication_error, src=0)
+            if publication_error[0] is not None:
+                raise RuntimeError(f"Checkpoint publication failed: {publication_error[0]}")
             del copy, state
             torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+            metrics["train/checkpoint_seconds"] = time.perf_counter() - save_started
         if rank == 0:
+            with (output / "train-metrics.jsonl").open("a") as handle:
+                handle.write(json.dumps({"step": step, **metrics}, allow_nan=False) + "\n")
             printed = " ".join(f"{k}={v:.4g}" for k, v in metrics.items())
             print(f"step {step}/{total} {printed}", flush=True)
             if run:
                 run.log(metrics, step=step)
+    torch.cuda.synchronize()
+    runtime = torch.tensor([time.perf_counter() - run_started,
+        torch.cuda.max_memory_allocated() / 2**30, torch.cuda.max_memory_reserved() / 2**30],
+        dtype=torch.float64, device="cuda")
+    if distributed:
+        dist.all_reduce(runtime, op=dist.ReduceOp.MAX)
+    wall, allocated, reserved = runtime.tolist()
+    if rank == 0:
+        (output / "runtime-summary.json").write_text(json.dumps(dict(completed_steps=step,
+            updates_this_process=step - first_step, schedule_steps=total, requested_max_steps=training.get("max_steps"),
+            world_size=world, wall_seconds=wall, peak_allocated_gib_including_save=allocated,
+            peak_reserved_gib_including_save=reserved, peak_scope="maximum across ranks"), indent=2) + "\n")
     if run:
         run.finish()
     if distributed:

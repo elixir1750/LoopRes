@@ -37,3 +37,9 @@ venv/
 /checkpoints
 /data
 /wandb/
+
+/.venv-loopres/
+/.venv-minisgl/
+/exp/
+
+/.apptainer*/

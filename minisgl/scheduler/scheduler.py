@@ -176,7 +176,10 @@ class Scheduler(SchedulerIOMixin):
                 next_token = next_tokens_cpu[i]
                 req.append_host(next_token.unsqueeze(0))
                 next_token = int(next_token.item())
-                finished = not req.can_decode
+                # GPU scheduling can already be one token ahead under overlap.
+                # Stop on replies actually delivered to the host, so the final
+                # in-flight token is returned before the length limit finishes.
+                finished = req.host_len >= req.max_device_len
                 if not req.sampling_params.ignore_eos:
                     finished |= next_token in self.stop_ids
                 if self.repeat_check:

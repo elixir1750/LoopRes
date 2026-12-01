@@ -9,3 +9,9 @@ def LoopResForCausalLM(config):
     from .loopres import Model
 
     return Model(config)
+
+
+def RecurrentForCausalLM(config):
+    from .recurrent import Model
+
+    return Model(config)

@@ -23,6 +23,7 @@ class RequestStatus:
     uid: int
     input_ids: List[int]
     output_ids: List[int]
+    ignore_eos: bool = False
 
 
 class LLM(Scheduler):
@@ -63,6 +64,7 @@ class LLM(Scheduler):
                     input_ids.tolist() if isinstance(tokens_or_prompt, str) else tokens_or_prompt
                 ),
                 output_ids=[],
+                ignore_eos=sampling_params.ignore_eos,
             )
         self.counter += added
         self.pending_requests = self.pending_requests[added:]
@@ -71,7 +73,7 @@ class LLM(Scheduler):
     def offline_send_result(self, reply: List[DetokenizeMsg]) -> None:
         for msg in reply:
             status = self.status_map[msg.uid]
-            if not (msg.finished and msg.next_token in self.stop_ids):
+            if status.ignore_eos or not (msg.finished and msg.next_token in self.stop_ids):
                 status.output_ids.append(msg.next_token)
 
     def generate(

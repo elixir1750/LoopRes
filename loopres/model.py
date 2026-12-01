@@ -275,6 +275,9 @@ def build(config: Mapping[str, Any], dtype: torch.dtype = torch.bfloat16) -> Qwe
     `LoopResForCausalLM` of the remaining keys, or with none the stock pretrained model."""
     options = dict(config)
     name, attention = options.pop("name"), options.pop("attn_implementation")
+    if "baseline" in options:
+        from loopres.baselines import build_baseline
+        return build_baseline(name, attention, options, dtype)
     if not options:
         return AutoModelForCausalLM.from_pretrained(name, torch_dtype=dtype, attn_implementation=attention)
     loop = LoopResConfig.from_pretrained(name, **options)

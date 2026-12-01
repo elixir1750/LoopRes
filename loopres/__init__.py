@@ -1,3 +1,4 @@
 from loopres.model import LoopResConfig, LoopResForCausalLM
+from loopres.baselines import RecurrentConfig, RecurrentForCausalLM
 
-__all__ = ["LoopResConfig", "LoopResForCausalLM"]
+__all__ = ["LoopResConfig", "LoopResForCausalLM", "RecurrentConfig", "RecurrentForCausalLM"]

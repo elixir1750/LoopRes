@@ -8,10 +8,10 @@ CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 TRAINING_KEYS = {
     "run_name", "output_dir", "report_to", "seed", "epochs", "max_steps", "per_device_train_batch_size",
     "gradient_accumulation_steps", "learning_rate", "adam_beta1", "adam_beta2", "weight_decay", "max_grad_norm",
-    "warmup_ratio", "lr_scheduler_type", "lr_scheduler_kwargs", "gradient_checkpointing", "save_steps",
+    "warmup_ratio", "lr_scheduler_type", "lr_scheduler_kwargs", "gradient_checkpointing", "save_steps", "save_total_limit",
 }
 # `loopres.model.build`'s keys: the base model, and for LoopRes its constructor's.
-MODEL_KEYS = {"name", "attn_implementation", "steps", "loop_layers", "attn_res_blocks", "previous_step"}
+MODEL_KEYS = {"name", "attn_implementation", "steps", "loop_layers", "attn_res_blocks", "previous_step", "baseline", "retention_init"}
 
 
 class ConfigTest(unittest.TestCase):
@@ -26,7 +26,7 @@ class ConfigTest(unittest.TestCase):
                 self.assertEqual(set(config["data"]), {"train", "sample_length"})
                 training = config["training"]
                 self.assertLessEqual(set(training), TRAINING_KEYS)
-                self.assertLessEqual(TRAINING_KEYS - {"max_steps", "lr_scheduler_kwargs"}, set(training))
+                self.assertLessEqual(TRAINING_KEYS - {"max_steps", "lr_scheduler_kwargs", "save_total_limit"}, set(training))
                 self.assertEqual(training["run_name"], path.stem)
                 self.assertEqual(training["output_dir"], f"outputs/{path.stem}")
                 self.assertIsInstance(training["learning_rate"], float)

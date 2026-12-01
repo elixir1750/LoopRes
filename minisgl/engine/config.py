@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, List
 
@@ -38,7 +38,11 @@ class EngineConfig:
     def model_config(self) -> ModelConfig:
         from minisgl.models import ModelConfig
 
-        return ModelConfig.from_hf(self.hf_config)
+        config = ModelConfig.from_hf(self.hf_config)
+        if self.max_seq_len_override is not None and self.max_seq_len_override > config.rotary_config.max_position:
+            config = replace(config, rotary_config=replace(
+                config.rotary_config, max_position=self.max_seq_len_override))
+        return config
 
     @property
     def max_seq_len(self) -> int:

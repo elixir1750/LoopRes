@@ -46,10 +46,20 @@ class ModelConfig:
             loop = {
                 "steps": config.steps,
                 "loop_layers": tuple(config.loop_layers),
-                "attn_res_blocks": config.attn_res_blocks,
-                "previous_step": config.previous_step,
                 "base_layers": num_layers,
             }
+            baseline = getattr(config, "baseline", None)
+            if baseline is not None:
+                first, last = loop["loop_layers"]
+                if baseline not in ("huginn", "ouro") or not 0 <= first < last <= num_layers:
+                    raise ValueError("Invalid recurrent baseline or loop interval")
+                if not isinstance(config.steps, int) or config.steps < 1:
+                    raise ValueError("Recurrent steps must be a positive integer")
+                if baseline == "ouro" and (first, last) != (0, num_layers):
+                    raise ValueError("Ouro must loop the entire stack")
+                loop["baseline"] = baseline
+            else:
+                loop.update(attn_res_blocks=config.attn_res_blocks, previous_step=config.previous_step)
             num_layers = cache_layers(loop)
         return cls(
             num_layers=num_layers,

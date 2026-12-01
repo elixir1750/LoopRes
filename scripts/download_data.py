@@ -17,6 +17,7 @@ from huggingface_hub import snapshot_download
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", default="oahzxl/LoopRes-Qwen3-SFT")
+    parser.add_argument("--revision", help="Immutable Hugging Face dataset revision")
     parser.add_argument(
         "--subsets", nargs="+", default=["Qwen3-235B-A22B", "Qwen3-8B"], help="Qwen3-235B-A22B and/or Qwen3-8B"
     )
@@ -24,7 +25,7 @@ def main() -> None:
     args = parser.parse_args()
 
     patterns = [f"{subset}/*.jsonl" for subset in args.subsets]
-    snapshot_download(args.dataset, repo_type="dataset", allow_patterns=patterns, local_dir=args.output)
+    snapshot_download(args.dataset, repo_type="dataset", revision=args.revision, allow_patterns=patterns, local_dir=args.output)
     for split in sorted(args.output.glob("*/*.jsonl")):
         print(split)
 

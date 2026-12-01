@@ -108,7 +108,8 @@ class Servers:
 
 
 def run(
-    servers: Servers, evaluation: Mapping[str, Any], names: list[str], output: Path, seed: int = 0
+    servers: Servers, evaluation: Mapping[str, Any], names: list[str], output: Path, seed: int = 0,
+    tasks_path: Path | None = None,
 ) -> dict[str, dict[str, float]]:
     """Each benchmark's scores; a benchmark whose entry holds a `limit` keeps that many documents of each leaf task,
     or of its EvalPlus problems, evenly spaced.
@@ -131,7 +132,7 @@ def run(
                 yield from leaves(value) if isinstance(value, dict) else [value]
 
         documents = {}
-        manager = TaskManager(include_path=str(Path(__file__).parent / "tasks"))
+        manager = TaskManager(include_path=str(tasks_path or Path(__file__).parent / "tasks"))
         for task in leaves(get_task_dict([entry["task"]], manager)):
             task.config.repeats = entry.get("samples", 1)
             documents[task] = spaced(len(task.eval_docs), entry.get("limit"))
@@ -345,6 +346,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--evaluation-config", type=Path, default=Path("configs/eval.yaml"))
     parser.add_argument("--benchmarks", nargs="+")
+    parser.add_argument("--tasks-path", type=Path, help="Optional task definitions with pinned local dataset paths; grading is unchanged")
     parser.add_argument("--seed", type=int, default=0, help="each benchmark's sampling seed; a repeat takes the next")
     parser.add_argument("--samples", type=int, help="replies per document or problem, for every benchmark")
     args = parser.parse_args()
@@ -356,7 +358,7 @@ def main() -> None:
 
     args.output.mkdir(parents=True, exist_ok=True)  # the servers append replies there before run() begins
     servers = Servers.connect(args.servers, args.output / "replies.jsonl", args.seed)
-    run(servers, evaluation, names, args.output, args.seed)
+    run(servers, evaluation, names, args.output, args.seed, tasks_path=args.tasks_path)
 
 
 if __name__ == "__main__":

@@ -26,12 +26,26 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+
+def recurrent_serving_dtype(checkpoint: Path, requested: str | None = None) -> str | None:
+    """Use the validated FP16 profile for recurrent checkpoints; honor overrides."""
+    if requested is not None:
+        return requested
+    config_path = Path(checkpoint) / 'config.json'
+    if config_path.is_file():
+        config = json.loads(config_path.read_text())
+        if config.get('model_type') == 'loopres_baseline' and config.get('baseline') in ('huginn', 'ouro'):
+            return 'float16'
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--gpus", type=int, nargs="+", default=[0])
     parser.add_argument("--port", type=int, default=30080)
     parser.add_argument("--python", default=sys.executable, help="the Python of minisgl's environment")
+    parser.add_argument("--dtype", choices=("float16", "bfloat16"), help="Explicit MiniSGL inference precision")
     parser.add_argument("--evaluation-config", type=Path, default=Path("configs/eval.yaml"))
     parser.add_argument("--max-new-tokens", type=int)
     parser.add_argument("--temperature", type=float)
@@ -40,6 +54,7 @@ def main() -> None:
     parser.add_argument("--presence-penalty", type=float)
     parser.add_argument("--repeat-check", action="store_true", help="servers stop a reply ending in a repeat")
     args = parser.parse_args()
+    args.dtype = recurrent_serving_dtype(args.checkpoint, args.dtype)
     # A termination runs the clean-up below, so the servers stop with this process.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
@@ -54,6 +69,9 @@ def main() -> None:
         port = args.port + 2 * index
         command = [args.python, "-m", "minisgl", "--model-path", str(args.checkpoint), "--port", str(port)]
         command += ["--sampling", json.dumps(sampling)] + ["--repeat-check"] * args.repeat_check
+        if args.dtype is not None:
+            command += ["--dtype", args.dtype]
+        command += ["--max-seq-len-override", str(max(65536, 2 * sampling["max_tokens"]))]
         env = os.environ | {"CUDA_VISIBLE_DEVICES": str(gpu), "PYTHONPATH": str(ROOT)}
         log = (args.checkpoint / f"server{gpu}.log").open("w")
         # Each server leads a process group of its own: the clean-up below reaps minisgl's workers with it.

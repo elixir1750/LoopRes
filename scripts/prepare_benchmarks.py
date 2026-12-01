@@ -40,6 +40,7 @@ IMAGE = "docker://ganler/evalplus:v0.3.1"
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", type=Path, default=Path("data/benchmarks"))
+    parser.add_argument("--skip-sandbox", action="store_true", help="Download all problem files without building an Apptainer sandbox")
     args = parser.parse_args()
 
     args.output.mkdir(parents=True, exist_ok=True)
@@ -56,6 +57,9 @@ def main() -> None:
             with urllib.request.urlopen(url) as response:
                 path.write_bytes(gzip.decompress(response.read()))
         print(f"{path}: {sum(1 for _ in path.open())} problems", flush=True)
+    if args.skip_sandbox:
+        print("EvalPlus sandbox build skipped explicitly", flush=True)
+        return
     sandbox = args.output / "evalplus-v0.3.1"
     if not sandbox.exists():
         subprocess.run(["apptainer", "build", "--sandbox", str(sandbox), IMAGE], check=True)
